@@ -1,0 +1,7 @@
+# Copy to config/local.properties (git-ignored) for machine-specific values and local credentials.
+# Same keys as src/main/resources/config/config.properties; sits above the per-environment files in precedence.
+#api.username=
+#api.password=
+#ui.username=
+#ui.password=
+#ui.headless=false

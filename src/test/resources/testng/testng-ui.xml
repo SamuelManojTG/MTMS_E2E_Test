@@ -1,0 +1,12 @@
+<!DOCTYPE suite SYSTEM "https://testng.org/testng-1.0.dtd">
+<!-- UI suite. Every class under com.tolaram.mtms.ui (any depth) is discovered automatically.
+     Run: mvn test -Pui   (optionally -Dgroups=smoke, -Dparallel.mode=classes -Dparallel.thread.count=4)
+     Listeners (Allure, failure conversion, Extent, reporting, parallel) are registered through
+     META-INF/services/org.testng.ITestNGListener, so they must NOT be repeated here. -->
+<suite name="MTMS UI Suite" verbose="1">
+    <test name="UI Tests">
+        <packages>
+            <package name="com.tolaram.mtms.ui.*"/>
+        </packages>
+    </test>
+</suite>

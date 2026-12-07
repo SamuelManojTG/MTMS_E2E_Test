@@ -1,0 +1,167 @@
+# buildspec-e2e.yml - run the TestNG suites directly on AWS CodeBuild (no Docker, no ECR).
+#
+# Used by Quality Hub's Run Automation screen (StartBuild with this buildspec path) and usable
+# by hand. Maven runs straight on the CodeBuild managed image (Java 21, preinstalled Chrome),
+# so UI suites run headless Chrome. buildspec.yml / buildspec-test-only.yml remain the
+# Docker + ECR flow. Setup: docs/AWS_CODEBUILD.md, "Quality Hub runs".
+#
+# Environment variables (plain; Quality Hub sets them from its "Build variables"):
+#   TEST_SUITE    api | ui | path to a TestNG xml, e.g. src/test/resources/testng/testng-api.xml
+#                 (default: api). Quality Hub: TEST_SUITE={{suiteXmlFile}}
+#   GIT_REF       branch name, for traceability only. Quality Hub: GIT_REF={{branch}}
+#   API_BASE_URL, UI_URL, TEST_ENV, UI_BROWSER, UI_HEADLESS, GRID_URL ... optional; any
+#                 framework setting can be given as its upper-cased env name (see ConfigManager)
+#   MAIL_TO       comma-separated recipients; replaces the SMTP JSON's mailTo for this build
+#                 (Quality Hub: MAIL_TO={{startedByEmail}})
+#   MAIL_CC       comma-separated addresses copied on the report email
+#
+# Set by Quality Hub for a run started from its Run Automation screen (unset otherwise, so
+# builds started any other way behave exactly as before):
+#   QH_RUN_ENVIRONMENT   dev | qa | uat  -> TEST_ENV (the framework's own override; selects
+#                        config/env/<environment>.properties)
+#   QH_RUN_BROWSER       chrome | firefox | edge | safari -> UI_BROWSER (only Chrome is
+#                        installed by this buildspec; the framework supports chrome, firefox,
+#                        edge and ie, not safari)
+#   QH_RUN_GROUPS / QH_RUN_EXCLUDED_GROUPS  comma-separated TestNG groups -> -Dgroups / -DexcludedGroups
+#   QH_RUN_THREAD_COUNT  1-64; above 1 -> PARALLEL_MODE=classes + PARALLEL_THREAD_COUNT
+#   QH_RUN_TESTS         NOT honoured: Surefire ignores the suite file when -Dtest is given,
+#                        which would defeat the suite chosen on Quality Hub. A notice is logged.
+#
+# From Parameter Store (env.parameter-store below). The CodeBuild service role needs
+# ssm:GetParameters on them:
+#   API_USERNAME / API_PASSWORD / UI_USERNAME / UI_PASSWORD   the test account(s)
+#   SMTP_CONFIG   SMTP settings JSON for the report email (keys documented in ci/send_report_email.py)
+version: 0.2
+
+env:
+  shell: bash
+  variables:
+    TEST_SUITE: "api"
+    ALLURE_VERSION: "2.29.0"
+    MAVEN_OPTS: "-Xmx2g"
+  parameter-store:
+    # TODO(mtms): replace <env> and confirm the real parameter names. Remove the lines this
+    # project does not use (a missing parameter fails the build).
+    API_USERNAME: "/mtms/<env>/automation/api-username"
+    API_PASSWORD: "/mtms/<env>/automation/api-password"
+    UI_USERNAME: "/mtms/<env>/automation/ui-username"
+    UI_PASSWORD: "/mtms/<env>/automation/ui-password"
+    SMTP_CONFIG: "/mtms/<env>/automation/smtp"
+
+phases:
+  install:
+    runtime-versions:
+      java: corretto21
+      python: 3.12   # report email (ci/send_report_email.py)
+    commands:
+      - java -version
+      - mvn -version
+
+      # Chrome is preinstalled on the standard images; install it only if missing.
+      - |
+        if ! command -v google-chrome >/dev/null 2>&1; then
+          echo "Installing Google Chrome..."
+          curl -sSfL -o /tmp/chrome.deb https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb
+          apt-get update -y
+          apt-get install -y /tmp/chrome.deb
+        fi
+        google-chrome --version
+
+      # Allure CLI for the HTML report (and the report email).
+      - |
+        curl -sSfL -o /tmp/allure.tgz \
+          "https://github.com/allure-framework/allure2/releases/download/${ALLURE_VERSION}/allure-${ALLURE_VERSION}.tgz"
+        tar -xzf /tmp/allure.tgz -C /opt
+        ln -sf "/opt/allure-${ALLURE_VERSION}/bin/allure" /usr/local/bin/allure
+        allure --version
+
+  pre_build:
+    commands:
+      - echo "Commit ${CODEBUILD_RESOLVED_SOURCE_VERSION:-unknown} (${GIT_REF:-unknown}), suite '${TEST_SUITE}'"
+
+      # Resolve TEST_SUITE to a suite file; fail clearly if it does not exist.
+      - |
+        case "$TEST_SUITE" in
+          api) SUITE_FILE=src/test/resources/testng/testng-api.xml ;;
+          ui)  SUITE_FILE=src/test/resources/testng/testng-ui.xml ;;
+          *)   SUITE_FILE="$TEST_SUITE" ;;
+        esac
+        if [ ! -f "$SUITE_FILE" ]; then
+          echo "TestNG suite file not found: $SUITE_FILE"
+          exit 1
+        fi
+        export SUITE_FILE
+
+      # What was chosen on Quality Hub's Run Automation screen. The framework's own overrides
+      # are used (environment variables beat every config file), so no file is rewritten.
+      # Quality Hub sends letters, digits and a few punctuation marks, never anything a
+      # shell would interpret.
+      - |
+        if [ -n "${QH_RUN_ENVIRONMENT:-}" ]; then
+          export TEST_ENV="$QH_RUN_ENVIRONMENT"
+          echo "TEST_ENV=$TEST_ENV (from Quality Hub)"
+        fi
+        if [ -n "${QH_RUN_BROWSER:-}" ]; then
+          export UI_BROWSER="$QH_RUN_BROWSER"
+          echo "UI_BROWSER=$UI_BROWSER (from Quality Hub)"
+          if [ "$UI_BROWSER" != "chrome" ]; then
+            echo "WARNING: only Chrome is installed on this image; UI tests fail with '$UI_BROWSER' unless it is installed (API suites are unaffected)."
+          fi
+        fi
+        if [ -n "${QH_RUN_THREAD_COUNT:-}" ] && [ "$QH_RUN_THREAD_COUNT" -gt 1 ] 2>/dev/null; then
+          export PARALLEL_MODE=classes PARALLEL_THREAD_COUNT="$QH_RUN_THREAD_COUNT"
+          echo "PARALLEL_MODE=classes PARALLEL_THREAD_COUNT=$PARALLEL_THREAD_COUNT (from Quality Hub)"
+        fi
+        MVN_EXTRA=()
+        if [ -n "${QH_RUN_GROUPS:-}" ]; then
+          MVN_EXTRA+=("-Dgroups=$QH_RUN_GROUPS")
+          echo "TestNG groups: $QH_RUN_GROUPS (from Quality Hub)"
+        fi
+        if [ -n "${QH_RUN_EXCLUDED_GROUPS:-}" ]; then
+          MVN_EXTRA+=("-DexcludedGroups=$QH_RUN_EXCLUDED_GROUPS")
+          echo "TestNG excluded groups: $QH_RUN_EXCLUDED_GROUPS (from Quality Hub)"
+        fi
+        if [ -n "${QH_RUN_TESTS:-}" ]; then
+          echo "NOTICE: QH_RUN_TESTS is not honoured by this buildspec (Surefire would ignore the suite file); running the whole suite."
+        fi
+        # buildspec 0.2 runs all commands in one shell, so these carry over to the build phase.
+
+  build:
+    commands:
+      # No '|| true': a failing test run fails the build; post_build still runs.
+      - mvn -B -ntp clean test -DsuiteXmlFile="$SUITE_FILE" "${MVN_EXTRA[@]}"
+
+  # Runs even when the build phase fails, so the reports are always produced.
+  post_build:
+    commands:
+      - mkdir -p target/allure-results target/extent
+      - allure generate target/allure-results --clean -o target/allure-report || echo "Allure report generation failed"
+
+      # Self-contained one-file copy of the report, attached to the email.
+      - allure generate target/allure-results --clean --single-file -o target/allure-report-single || echo "Single-file Allure report generation failed"
+      # Report email; logs and carries on if sending fails, never changes the build result.
+      - python3 ci/send_report_email.py
+
+      - echo "Build finished with status ${CODEBUILD_BUILD_SUCCEEDING} (1 = passed, 0 = failed)"
+
+reports:
+  e2e-tests:
+    base-directory: target/surefire-reports
+    files:
+      - "testng-results.xml"
+    file-format: TESTNGXML
+
+# Uploaded only if the project has S3 artifacts configured; ignored otherwise.
+artifacts:
+  name: e2e-$CODEBUILD_BUILD_NUMBER
+  base-directory: target
+  files:
+    - "allure-report/**/*"
+    - "allure-results/**/*"
+    - "extent/**/*"
+    - "surefire-reports/**/*"
+
+# Used only if caching is enabled on the project; ignored otherwise.
+cache:
+  paths:
+    - "/root/.m2/**/*"

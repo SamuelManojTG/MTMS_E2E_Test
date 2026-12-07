@@ -1,0 +1,11 @@
+<!DOCTYPE suite SYSTEM "https://testng.org/testng-1.0.dtd">
+<!-- API suite. Every class under com.tolaram.mtms.api (any depth) is discovered automatically.
+     Run: mvn test -Papi   (optionally -Dgroups=smoke, -Dparallel.mode=classes -Dparallel.thread.count=4)
+     Listeners are registered through META-INF/services/org.testng.ITestNGListener. -->
+<suite name="MTMS API Suite" verbose="1">
+    <test name="API Tests">
+        <packages>
+            <package name="com.tolaram.mtms.api.*"/>
+        </packages>
+    </test>
+</suite>

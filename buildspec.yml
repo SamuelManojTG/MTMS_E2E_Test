@@ -1,0 +1,100 @@
+# AWS CodeBuild buildspec: build the MTMS automation Docker image, push it to
+# Amazon ECR, then run one TestNG suite inside a container of that image.
+# See docs/AWS_CODEBUILD.md for full setup instructions.
+#
+# "Build + push + run" flow. If image builds become a bottleneck, point the CodeBuild
+# project that does day-to-day/scheduled runs at buildspec-test-only.yml instead
+# (pulls an already-pushed image, no build/push).
+#
+# Required CodeBuild project environment variables (plain, non-secret):
+#   AWS_ACCOUNT_ID      - target AWS account ID
+#   AWS_DEFAULT_REGION  - e.g. ap-south-1
+#   ECR_REPOSITORY      - e.g. mtms-e2e-automation   # TODO(mtms): confirm ECR repo name
+#
+# Optional plain environment variables (passed into the test container only if set):
+#   TEST_SUITE     - file under src/test/resources/testng/ (default testng-api.xml;
+#                    e.g. testng-api.xml, testng-ui.xml)
+#   TEST_ENV       - framework config environment selector
+#   API_BASE_URL, UI_URL, UI_BROWSER, UI_HEADLESS
+#   GRID_URL       - remote Selenium Grid URL (UI suites in CodeBuild should use it)
+#   PARALLEL_MODE, PARALLEL_THREAD_COUNT
+#   INSTALL_CHROME - "true" to bake Chrome into the image (UI suites without a Grid)
+#
+# Secrets are injected from SSM Parameter Store (env.parameter-store below):
+#   API_USERNAME, API_PASSWORD, UI_USERNAME, UI_PASSWORD
+# Alternative: omit them here and set <KEY>_SSM_PARAMETER (e.g.
+# API_PASSWORD_SSM_PARAMETER) so the framework resolves them from SSM itself.
+
+version: 0.2
+
+env:
+  parameter-store:
+    # TODO(mtms): replace <env> and confirm the real parameter names. Remove the UI_*
+    # lines if this project only runs API suites (a missing parameter fails the build).
+    API_USERNAME: "/mtms/<env>/automation/api-username"
+    API_PASSWORD: "/mtms/<env>/automation/api-password"
+    UI_USERNAME: "/mtms/<env>/automation/ui-username"
+    UI_PASSWORD: "/mtms/<env>/automation/ui-password"
+
+phases:
+  install:
+    runtime-versions:
+      docker: 20
+
+  pre_build:
+    commands:
+      - echo "Authenticating to Amazon ECR..."
+      - ECR_REGISTRY="${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_DEFAULT_REGION}.amazonaws.com"
+      - aws ecr get-login-password --region "$AWS_DEFAULT_REGION" | docker login --username AWS --password-stdin "$ECR_REGISTRY"
+      - IMAGE_TAG="${CODEBUILD_RESOLVED_SOURCE_VERSION:-manual-$(date +%Y%m%d%H%M%S)}"
+      - TEST_SUITE="${TEST_SUITE:-testng-api.xml}"
+      - echo "Building image tag $IMAGE_TAG; suite $TEST_SUITE"
+
+  build:
+    commands:
+      - echo "Building Docker image..."
+      - docker build --build-arg INSTALL_CHROME="${INSTALL_CHROME:-false}" -t "$ECR_REPOSITORY:$IMAGE_TAG" .
+      - docker tag "$ECR_REPOSITORY:$IMAGE_TAG" "$ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG"
+      - docker tag "$ECR_REPOSITORY:$IMAGE_TAG" "$ECR_REGISTRY/$ECR_REPOSITORY:latest"
+
+  post_build:
+    commands:
+      # post_build runs even when build failed - never push/run in that case.
+      - '[ "$CODEBUILD_BUILD_SUCCEEDING" = "1" ] || { echo "Build phase failed; skipping push and test run"; exit 1; }'
+      - echo "Pushing image to ECR (immutable tag + latest)..."
+      - docker push "$ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG"
+      - docker push "$ECR_REGISTRY/$ECR_REPOSITORY:latest"
+      - |
+        echo "Running suite $TEST_SUITE in a container of the pushed image..."
+        # `-e NAME` (no value) forwards the variable only if it is set, so unset
+        # optional settings fall through to the framework's own defaults, and secret
+        # values never appear on the command line / in the build log.
+        CONTAINER_ID=$(docker create --shm-size=1g \
+          -e TEST_SUITE \
+          -e TEST_ENV -e API_BASE_URL -e UI_URL -e UI_BROWSER -e UI_HEADLESS \
+          -e GRID_URL -e PARALLEL_MODE -e PARALLEL_THREAD_COUNT \
+          -e API_USERNAME -e API_PASSWORD -e UI_USERNAME -e UI_PASSWORD \
+          "$ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG")
+        docker start -a "$CONTAINER_ID"
+        TEST_EXIT_CODE=$?
+        # Copy reports out even when tests failed; only the copy may be non-fatal.
+        mkdir -p target/surefire-reports target/allure-results target/extent
+        docker cp "$CONTAINER_ID":/app/target/surefire-reports/. target/surefire-reports/ || echo "No surefire-reports to copy"
+        docker cp "$CONTAINER_ID":/app/target/allure-results/. target/allure-results/ || echo "No allure-results to copy"
+        docker cp "$CONTAINER_ID":/app/target/extent/. target/extent/ || echo "No extent reports to copy"
+        docker rm "$CONTAINER_ID" > /dev/null
+        # Preserve the test exit code: non-zero fails the CodeBuild build.
+        exit $TEST_EXIT_CODE
+
+reports:
+  mtms-suite:
+    files:
+      - "testng-results.xml"
+    base-directory: "target/surefire-reports"
+    file-format: "TESTNGXML"
+
+artifacts:
+  files:
+    - "target/surefire-reports/**/*"
+    - "target/allure-results/**/*"
+    - "target/extent/**/*"

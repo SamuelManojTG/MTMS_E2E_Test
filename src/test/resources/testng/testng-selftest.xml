@@ -1,0 +1,9 @@
+<!DOCTYPE suite SYSTEM "https://testng.org/testng-1.0.dtd">
+<!-- Framework self-tests: no network, no real browser. This is what a plain `mvn test` runs. -->
+<suite name="MTMS Framework Self-Tests" verbose="1">
+    <test name="Framework Self-Tests">
+        <packages>
+            <package name="com.tolaram.mtms.selftest.*"/>
+        </packages>
+    </test>
+</suite>

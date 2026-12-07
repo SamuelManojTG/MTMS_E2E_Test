@@ -1,0 +1,22 @@
+# Never bake real credentials / local overrides into the automation image.
+# Credentials arrive as env vars (or SSM) at `docker run` time - see docs/AWS_CODEBUILD.md.
+**/config/local.properties
+**/config/*credentials*
+**/*credentials*.properties
+.env
+.env.*
+*.pem
+*.key
+
+# Build output / local tooling state - regenerated inside the image.
+target/
+.idea/
+.vscode/
+.git/
+.gitignore
+
+# Local test-run artifacts, not part of the framework itself.
+allure-report/
+.allure/
+logs/
+*.log

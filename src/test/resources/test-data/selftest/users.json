@@ -1,0 +1,4 @@
+[
+  { "name": "Cleo", "roles": ["admin", "qa"] },
+  { "name": "Dev", "roles": ["viewer"] }
+]
